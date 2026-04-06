@@ -12,10 +12,11 @@ Rule inventory (6 non-trivial rules + 1 anomaly module as required by §4):
   2. _rule_port_scan_fast         — high distinct-port count in short window
   3. _rule_port_scan_slow         — moderate distinct-port count in long window
   4. _rule_root_login_attempt     — any root/admin credential attempt
-  5. _rule_after_hours_login      — successful login between 00:00–06:00
+  5. _rule_after_hours_login      — configurable after-hours window + weekend detection
   6. _rule_privilege_escalation   — privilege_escalation event from host sensor
   7. _rule_multistep_compromise   — multi-step: brute_force → success → suspicious_process
-  [A] _rule_anomalous_conn_rate   — z-score anomaly on per-IP connection rate
+  8. _rule_replay_attack          — detects benign-then-escalate rate transition per IP
+  [A] _rule_anomalous_conn_rate   — z-score anomaly: conn_rate, login_rate, distinct_user_rate
 
 §3 enforcement is centralised in _emit_alert():
   Critical requires len(sources) >= 2  OR  a confirmed multi-step pattern.
@@ -222,17 +223,37 @@ SLOW_SCAN_THRESHOLD = 10   # distinct ports within SLOW_SCAN_WINDOW
 
 
 class CorrelationEngine:
-    def __init__(self, alert_callback: Callable[[Alert], None], scorer: Scorer):
-        self.alert_callback = alert_callback
-        self.scorer         = scorer
+    def __init__(self, alert_callback: Callable[[Alert], None], scorer: Scorer,
+                 after_hours_start: int = 0, after_hours_end: int = 6):
+        """
+        Args:
+            after_hours_start: Local hour (0-23) that begins the after-hours period.
+            after_hours_end:   Local hour (0-23, exclusive) that ends the after-hours period.
+                               Defaults to 00:00–06:00. Set both to 0 to disable.
+        """
+        self.alert_callback     = alert_callback
+        self.scorer             = scorer
+        self.after_hours_start  = after_hours_start
+        self.after_hours_end    = after_hours_end
 
         # ── Sliding window counters ───────────────────────────────────────────
-        self._bf_counter   = SlidingWindowCounter(CORR_WINDOW)   # failed logins
-        self._conn_counter = SlidingWindowCounter(CORR_WINDOW)   # connections/IP
+        self._bf_counter        = SlidingWindowCounter(CORR_WINDOW)   # failed logins
+        self._conn_counter      = SlidingWindowCounter(CORR_WINDOW)   # connections/IP
+        self._login_counter     = SlidingWindowCounter(CORR_WINDOW)   # login attempts/IP
+
+        # ── Replay: dual-window counters for phase-transition detection ────────
+        # Short window captures current burst; long window is the stable baseline.
+        self._replay_short  = SlidingWindowCounter(10.0)   # current  rate window
+        self._replay_long   = SlidingWindowCounter(30.0)   # baseline rate window
 
         # ── Distinct port trackers ────────────────────────────────────────────
         self._fast_ports = DistinctPortTracker(CORR_WINDOW)
         self._slow_ports = DistinctPortTracker(SLOW_SCAN_WINDOW)
+
+        # ── Distinct username tracker per IP (for distinct_user_rate anomaly) ──
+        # ip -> deque of (username, timestamp)
+        self._user_deque: dict[str, deque] = defaultdict(deque)
+        self._user_lock = threading.Lock()
 
         # ── Anomaly detector ─────────────────────────────────────────────────
         self._anomaly = AnomalyDetector(window=100, threshold=3.0)
@@ -261,6 +282,9 @@ class CorrelationEngine:
         """Clear all state between experiments."""
         self._bf_counter.reset()
         self._conn_counter.reset()
+        self._login_counter.reset()
+        self._replay_short.reset()
+        self._replay_long.reset()
         self._fast_ports.reset()
         self._slow_ports.reset()
         self._anomaly.reset()
@@ -268,6 +292,8 @@ class CorrelationEngine:
         self._alerted_critical.clear()
         with self._ce_lock:
             self._cross_evidence.clear()
+        with self._user_lock:
+            self._user_deque.clear()
         self.scorer.reset()
 
     # ── Cross-source evidence tracking ───────────────────────────────────────
@@ -344,6 +370,7 @@ class CorrelationEngine:
         self._rule_after_hours_login(event)
         self._rule_privilege_escalation(event)
         self._rule_multistep_compromise(event)
+        self._rule_replay_attack(event)         # replay / blending detector
         self._rule_anomalous_conn_rate(event)   # anomaly module
 
     # ══════════════════════════════════════════════════════════════════════════
@@ -518,18 +545,36 @@ class CorrelationEngine:
 
     def _rule_after_hours_login(self, event: Event):
         """
-        A successful login between 00:00 and 06:00 local time is suspicious.
-        Scored as Medium; Critical if the same IP also has network anomalies.
+        A successful login during the configured after-hours window or on a
+        weekend is suspicious.
 
-        TODO for student: make the after-hours window configurable (pass in
-        as constructor argument). Also consider adding day-of-week logic —
-        weekend logins outside business hours are even more suspicious.
+        After-hours window: [after_hours_start, after_hours_end) local time,
+        configurable via CorrelationEngine constructor (default 00:00–06:00).
+
+        Weekend detection: logins on Saturday (tm_wday=5) or Sunday (tm_wday=6)
+        outside of business hours receive at least Medium severity; combined
+        after-hours + weekend earns High even from a single sensor.
+
+        Severity table:
+          After-hours only          → Medium (Critical if corroborated)
+          Weekend only              → Low    (Medium if corroborated)
+          After-hours + weekend     → High   (Critical if corroborated)
         """
         if event.event_type != "successful_login":
             return
 
-        hour = time.localtime(event.timestamp).tm_hour
-        if not (0 <= hour < 6):
+        lt       = time.localtime(event.timestamp)
+        hour     = lt.tm_hour
+        is_weekend = lt.tm_wday >= 5   # Saturday=5, Sunday=6
+
+        # Determine if within configured after-hours window
+        if self.after_hours_start < self.after_hours_end:
+            in_after_hours = self.after_hours_start <= hour < self.after_hours_end
+        else:
+            # Wraps midnight: e.g. start=22, end=6  → 22:00–06:00
+            in_after_hours = hour >= self.after_hours_start or hour < self.after_hours_end
+
+        if not in_after_hours and not is_weekend:
             return
 
         entity = event.src_ip or event.username
@@ -537,14 +582,27 @@ class CorrelationEngine:
                                  weight=WEIGHTS["after_hours_login"],
                                  timestamp=event.timestamp)
         score_val = self.scorer.get_score(entity)
-        final_sev = "critical" if self._sources_corroborated(entity) else "medium"
+
+        # Determine base severity from combination of factors
+        if in_after_hours and is_weekend:
+            base_sev = "high"
+            reason   = f"after-hours ({hour:02d}:00) + weekend"
+        elif in_after_hours:
+            base_sev = "medium"
+            reason   = f"after-hours ({hour:02d}:00)"
+        else:  # weekend only
+            base_sev = "low"
+            reason   = "weekend"
+
+        # Upgrade to Critical if corroborated by a second sensor
+        final_sev = "critical" if self._sources_corroborated(entity) else base_sev
 
         self._emit_alert(
             rule        = "after_hours_login",
             severity    = final_sev,
             score       = score_val,
             entity      = entity,
-            description = (f"Successful login at {hour:02d}:00 by "
+            description = (f"Suspicious login [{reason}] by "
                            f"'{event.username}' from {event.src_ip}"),
             event_ids   = [event.event_id],
         )
@@ -654,46 +712,181 @@ class CorrelationEngine:
             )
 
     # ══════════════════════════════════════════════════════════════════════════
-    # Anomaly module [A]: Z-score connection rate anomaly (§4, §7)
+    # Rule 8: Replay / phase-transition attack detector
     # ══════════════════════════════════════════════════════════════════════════
 
-    def _rule_anomalous_conn_rate(self, event: Event):
+    def _rule_replay_attack(self, event: Event):
         """
-        Statistical anomaly detection on per-IP connection rate.
-        Uses the rolling z-score formula from §7:
-            z_f = (f_t - μ_f) / (σ_f + ε)
+        Detect a "benign-then-escalate" replay pattern: an IP that previously
+        exhibited normal connection rates suddenly spikes its rate, blending the
+        attack into established session history.
 
-        Emits Medium alert when z >= threshold (3.0 by default).
-        Does not emit Critical on its own (single-source anomaly).
+        Mechanism (§7 / §8 requirement):
+          - Maintain two SlidingWindowCounters per IP:
+              · _replay_long  (30 s) → stable baseline rate
+              · _replay_short (10 s) → current burst rate
+          - After each port_connect, feed _replay_short rate into the shared
+            AnomalyDetector under feature key "replay_rate:{ip}".
+          - A z-score ≥ threshold AND a non-trivial baseline (>0) signals a
+            rate transition: the IP went from "normal" to "attack" speed.
 
-        TODO for student: extend this to also track login attempt rate and
-        distinct-user rate per IP as separate features. The AnomalyDetector
-        supports arbitrary feature keys — just call update_and_score() with
-        a new key like "login_rate:{ip}".
+        Why two counters instead of one?
+          The standard connection-rate rule (_rule_anomalous_conn_rate) uses a
+          single CORR_WINDOW counter that resets its baseline on every call.
+          The replay detector uses a *longer* baseline window so that the warm
+          phase (benign traffic) acts as the μ; the attack phase then deviates.
+
+        Severity: Medium base; Critical if sources_corroborated (both sensors
+        see activity from the same IP in CORR_WINDOW).
         """
         if event.event_type != "port_connect" or not event.src_ip:
             return
 
-        key = f"net:{event.src_ip}"
-        self._conn_counter.add(key, event.timestamp)
-        rate = self._conn_counter.count(key)   # connections/CORR_WINDOW
+        ip       = event.src_ip
+        key      = f"replay:{ip}"
+        ts       = event.timestamp
 
-        z = self._anomaly.update_and_score(f"conn_rate:{event.src_ip}", float(rate))
+        self._replay_short.add(key, ts)
+        self._replay_long.add(key, ts)
+
+        current_rate  = self._replay_short.count(key)   # bursts in last 10 s
+        baseline_rate = self._replay_long.count(key)    # activity in last 30 s
+
+        # Only compare once baseline has warmed up (need contrast between phases)
+        if baseline_rate < 5:
+            return
+
+        z = self._anomaly.update_and_score(f"replay_rate:{ip}", float(current_rate))
         if z == 0.0:
             return
 
-        self.scorer.add_evidence(event.src_ip, "anomaly_connection",
+        # Require a positive baseline (there WAS a benign phase first)
+        if baseline_rate == 0:
+            return
+
+        self.scorer.add_evidence(ip, "anomaly_connection",
                                  weight=WEIGHTS["anomaly_connection"] * z,
-                                 timestamp=event.timestamp)
-        score_val = self.scorer.get_score(event.src_ip)
-        final_sev = "critical" if self._sources_corroborated(event.src_ip) else "medium"
+                                 timestamp=ts)
+        score_val = self.scorer.get_score(ip)
+        final_sev = "critical" if self._sources_corroborated(ip) else "medium"
 
         self._emit_alert(
-            rule        = "anomalous_conn_rate",
+            rule        = "replay_transition",
             severity    = final_sev,
             score       = score_val,
-            entity      = event.src_ip,
-            description = (f"Anomalous connection rate from {event.src_ip}: "
-                           f"rate={rate}, z={z:.2f}"),
+            entity      = ip,
+            description = (f"Replay/blending attack: {ip} transitioned from "
+                           f"baseline_rate={baseline_rate} to burst_rate={current_rate} "
+                           f"(z={z:.2f})"),
             event_ids   = [event.event_id],
         )
+
+    # ══════════════════════════════════════════════════════════════════════════
+    # Anomaly module [A]: Z-score anomaly on connection rate, login rate,
+    #                     and distinct-user rate (§4, §7)
+    # ══════════════════════════════════════════════════════════════════════════
+
+    def _rule_anomalous_conn_rate(self, event: Event):
+        """
+        Statistical anomaly detection using the rolling z-score formula (§7):
+            z_f = (f_t - μ_f) / (σ_f + ε)
+
+        Three independent feature keys are tracked per IP:
+
+          conn_rate:{ip}         — network connection burst rate (port_connect events)
+          login_rate:{ip}        — failed login attempt rate (failed_login events)
+          distinct_user_rate:{ip} — number of distinct usernames attempted per IP
+                                    within CORR_WINDOW (failed_login events)
+
+        Why three features?
+          Connection rate alone misses attackers that connect slowly but hammer
+          credentials. Login rate catches credential-stuffers who reuse one port.
+          Distinct-user rate catches credential sprayers who try many usernames
+          from a single IP — a strong signal not caught by raw count rules.
+
+        Each feature emits an independent alert at Medium severity (Critical if
+        corroborated). Multiple feature anomalies from the same IP will each
+        add evidence to the scorer, naturally raising the composite score.
+        """
+        ip = event.src_ip
+        if not ip:
+            return
+
+        # ── Feature 1: connection rate (network events) ───────────────────────
+        if event.event_type == "port_connect":
+            key = f"net:{ip}"
+            self._conn_counter.add(key, event.timestamp)
+            rate = self._conn_counter.count(key)
+
+            z = self._anomaly.update_and_score(f"conn_rate:{ip}", float(rate))
+            if z > 0.0:
+                self.scorer.add_evidence(ip, "anomaly_connection",
+                                         weight=WEIGHTS["anomaly_connection"] * z,
+                                         timestamp=event.timestamp)
+                score_val = self.scorer.get_score(ip)
+                final_sev = "critical" if self._sources_corroborated(ip) else "medium"
+                self._emit_alert(
+                    rule        = "anomalous_conn_rate",
+                    severity    = final_sev,
+                    score       = score_val,
+                    entity      = ip,
+                    description = (f"Anomalous connection rate from {ip}: "
+                                   f"rate={rate}, z={z:.2f}"),
+                    event_ids   = [event.event_id],
+                )
+
+        # ── Feature 2: login attempt rate (host events) ───────────────────────
+        elif event.event_type == "failed_login":
+            lkey = f"login:{ip}"
+            self._login_counter.add(lkey, event.timestamp)
+            login_rate = self._login_counter.count(lkey)
+
+            z_login = self._anomaly.update_and_score(f"login_rate:{ip}", float(login_rate))
+            if z_login > 0.0:
+                self.scorer.add_evidence(ip, "anomaly_connection",
+                                         weight=WEIGHTS["anomaly_connection"] * z_login,
+                                         timestamp=event.timestamp)
+                score_val = self.scorer.get_score(ip)
+                final_sev = "critical" if self._sources_corroborated(ip) else "medium"
+                self._emit_alert(
+                    rule        = "anomalous_login_rate",
+                    severity    = final_sev,
+                    score       = score_val,
+                    entity      = ip,
+                    description = (f"Anomalous login attempt rate from {ip}: "
+                                   f"rate={login_rate}, z={z_login:.2f}"),
+                    event_ids   = [event.event_id],
+                )
+
+            # ── Feature 3: distinct username rate ─────────────────────────────
+            # Track (username, timestamp) pairs per IP; prune old entries.
+            if event.username:
+                now = time.time()
+                with self._user_lock:
+                    dq = self._user_deque[ip]
+                    dq.append((event.username, event.timestamp))
+                    # Prune entries outside CORR_WINDOW
+                    cutoff = now - CORR_WINDOW
+                    while dq and dq[0][1] < cutoff:
+                        dq.popleft()
+                    distinct_users = len({u for u, _ in dq})
+
+                z_user = self._anomaly.update_and_score(
+                    f"distinct_user_rate:{ip}", float(distinct_users)
+                )
+                if z_user > 0.0:
+                    self.scorer.add_evidence(ip, "anomaly_connection",
+                                             weight=WEIGHTS["anomaly_connection"] * z_user,
+                                             timestamp=event.timestamp)
+                    score_val = self.scorer.get_score(ip)
+                    final_sev = "critical" if self._sources_corroborated(ip) else "medium"
+                    self._emit_alert(
+                        rule        = "anomalous_distinct_user_rate",
+                        severity    = final_sev,
+                        score       = score_val,
+                        entity      = ip,
+                        description = (f"Anomalous distinct-username rate from {ip}: "
+                                       f"{distinct_users} unique usernames in "
+                                       f"{CORR_WINDOW:.0f}s, z={z_user:.2f}"),
+                        event_ids   = [event.event_id],
+                    )

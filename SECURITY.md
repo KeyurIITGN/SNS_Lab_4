@@ -75,14 +75,62 @@ The z-score anomaly detector (`AnomalyDetector` in `correlation.py`) implements:
 z_f = (f_t - μ_f) / (σ_f + ε)
 ```
 
-- **Feature:** per-IP connection rate (connections per 60s window)
-- **Baseline:** rolling 100-sample history per IP
+- **Baseline:** rolling 100-sample history per feature key
 - **Threshold:** z ≥ 3.0 triggers an anomaly alert
 - **Warm-up:** first 10 samples are ignored to avoid startup false positives
 - **ε = 1e-6** prevents division by zero on constant-rate traffic
 
-The anomaly module complements rule-based detectors: it catches novel attack
-patterns not covered by the explicit rules (e.g., a new type of scan).
+Three independent feature keys are tracked per IP:
+
+| Feature key | Data source | What it catches |
+|---|---|---|
+| `conn_rate:{ip}` | Network sensor (`port_connect`) | Connection bursts / fast scanners |
+| `login_rate:{ip}` | Host sensor (`failed_login`) | Credential-stuffers using one port |
+| `distinct_user_rate:{ip}` | Host sensor (`failed_login`) | Credential-spraying (many usernames, one IP) |
+
+Each feature fires an independent `medium` alert and adds weighted evidence to
+the scorer. Multiple simultaneous anomalies from the same IP compound naturally.
+
+---
+
+## 4a. Replay / Phase-Transition Attack Detection
+
+Canonical replay attacks blend in by first establishing a normal traffic
+baseline, then escalating to attack traffic. Standard rate rules miss this
+because they have no memory of the benign phase.
+
+**Rule 8 — `replay_transition`** uses two `SlidingWindowCounter` instances:
+- `_replay_long` (30 s) — records the *baseline* rate established during the
+  benign warm-up phase.
+- `_replay_short` (10 s) — captures the *current burst* rate.
+
+After each `port_connect`, the short-window rate is scored against the IP's
+history via `AnomalyDetector("replay_rate:{ip}", ...)`. A z-score ≥ 3.0 with a
+non-zero baseline means the IP transitioned from normal to attack speed.
+
+**Why this outperforms a single counter:** A single window normalises within
+itself, making the benign phase part of the mean. The dual-window approach
+anchors the mean in the benign phase, so the attack phase is measured against
+actual normal behaviour.
+
+---
+
+## 4b. Configurable After-Hours + Weekend Detection
+
+`_rule_after_hours_login` accepts `after_hours_start` and `after_hours_end`
+as `CorrelationEngine` constructor arguments (defaults: 0–6, i.e. 00:00–06:00).
+
+The window correctly wraps midnight (e.g., 22:00–06:00). Additionally:
+
+| Condition | Base severity |
+|---|---|
+| After-hours only | Medium |
+| Weekend only (Sat/Sun) | Low |
+| After-hours + weekend | High |
+
+All levels are upgraded to `Critical` if corroborated by a second sensor.
+This graduated approach avoids treating all non-business-hours logins as
+equally suspicious, reducing false positives for on-call engineers.
 
 ---
 
@@ -141,8 +189,14 @@ under the threat model.
 - **No authentication** between components (assumes trusted localhost)
 - **No persistent storage** — state is lost on process restart
 - **No encryption** on the EventBus queue (in-process only; no risk)
-- **Anomaly detector warm-up** — needs ~10 events per IP before scoring;
-  first-time attackers may get one free pass before detection starts
+- **Anomaly detector warm-up** — needs ~10 events per IP before each feature
+  key starts scoring; first-time attackers may get one free pass
 - **Cooldown can be exploited** — an attacker who knows the cooldown values
   can time bursts to avoid re-alerting. Randomising cooldown values would
-  mitigate this.
+  mitigate this
+- **Replay detector requires warm-up traffic** — `_rule_replay_attack` needs
+  at least 5 events in the 30 s baseline window before it can detect
+  phase transitions; a very patient attacker could start slowly enough to
+  never trip this threshold
+- **After-hours window does not account for time zones** — uses local system
+  time; deployments spanning time zones should pass explicit UTC offsets

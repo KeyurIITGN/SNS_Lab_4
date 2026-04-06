@@ -62,9 +62,10 @@ class HostSensor:
         self.emit("successful_login", username=username, src_ip=src_ip, label=label)
 
     def suspicious_process(self, process: str, username: str,
+                           src_ip: str = "",
                            label: Label = "malicious"):
         self.emit("suspicious_process", process=process, username=username,
-                  label=label)
+                  src_ip=src_ip, label=label)
 
     def privilege_escalation(self, username: str, src_ip: str = "",
                              label: Label = "malicious"):

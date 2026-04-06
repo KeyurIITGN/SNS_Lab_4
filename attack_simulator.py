@@ -287,4 +287,5 @@ class AttackSimulator:
         time.sleep(0.2)
 
         # Stage 3: Attacker runs a suspicious process (e.g., reverse shell)
-        self.host.suspicious_process("/bin/bash -i", "root", label="malicious")
+        # Pass src_ip so entity key matches the brute-force/login stages.
+        self.host.suspicious_process("/bin/bash -i", "root", src_ip=src_ip, label="malicious")
